@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Net server for clilap.org — network utilities on port 3215."""
 
-import ipaddress, json, re, socket, ssl, struct, subprocess, time
+import http.client, ipaddress, json, re, socket, ssl, struct, subprocess, time, urllib.request
 from datetime import datetime, timezone, timedelta
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
@@ -65,6 +65,85 @@ def html_wrap(ansi_text, title='Clilap Net'):
 def sep(nc=False): return '═' * 60 if nc else DC + '═' * 60 + R
 def cc(code, text, nc): return text if nc else code + text + R
 def hint(text, nc): return cc(DC, '  ' + text, nc)
+
+
+# ── 接続先の検査 ──────────────────────────────────────────────────────────────
+# 利用者が指定したホストへは、名前解決の結果を検査し、検査したアドレスにだけつなぐ。
+# リダイレクト先も同じ接続処理を通るので、途中で内部のアドレスへ向けられても断る。
+
+BLOCKED_MESSAGE = 'プライベートIPへのアクセスは禁止されています'
+
+class BlockedHost(Exception):
+    def __init__(self): super().__init__(BLOCKED_MESSAGE)
+
+_V6_PUBLIC  = ipaddress.ip_network('2000::/3')
+_V6_SPECIAL = [ipaddress.ip_network(n) for n in ('2001::/23', '2001:db8::/32', '2002::/16', '3fff::/20')]
+
+def is_public_ip(address):
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if ip.version == 6:
+        # IPv4射影アドレスなどは 2000::/3 に入らないので、ここで断られる
+        return ip in _V6_PUBLIC and not any(ip in n for n in _V6_SPECIAL)
+    return ip.is_global and not ip.is_multicast
+
+def _is_own_address(family, address):
+    """経路の送信元が宛先と同じなら、このサーバー自身のアドレス(パケットは送らない)"""
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            s.connect((address, 9))
+            return s.getsockname()[0] == address
+    except OSError:
+        return False
+
+def resolve_public(host, port):
+    """(family, address) の一覧を返す。1つでも内部のアドレスがあれば BlockedHost"""
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    targets = list(dict.fromkeys((i[0], i[4][0]) for i in infos))
+    for family, address in targets:
+        if not is_public_ip(address):
+            raise BlockedHost()
+        # 自分自身は、外へ公開しているWebのポートだけを許す
+        if port not in (80, 443) and _is_own_address(family, address):
+            raise BlockedHost()
+    return targets
+
+def public_connect(host, port, timeout):
+    error = OSError('接続先がありません')
+    for _, address in resolve_public(host, port):
+        try:
+            return socket.create_connection((address, port), timeout=timeout)
+        except OSError as e:
+            error = e
+    raise error
+
+class PublicHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = public_connect(self.host, self.port, self.timeout)
+
+class PublicHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        sock = public_connect(self.host, self.port, self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+class _PublicHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req): return self.do_open(PublicHTTPConnection, req)
+
+class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(PublicHTTPSConnection, req, context=ssl.create_default_context())
+
+# ftp: や file: を扱う部品は入れない
+_public_opener = urllib.request.OpenerDirector()
+for _h in (_PublicHTTPHandler, _PublicHTTPSHandler, urllib.request.HTTPRedirectHandler,
+           urllib.request.HTTPDefaultErrorHandler, urllib.request.HTTPErrorProcessor,
+           urllib.request.UnknownHandler):
+    _public_opener.add_handler(_h())
+
+def public_urlopen(req, timeout):
+    return _public_opener.open(req, timeout=timeout)
 
 
 # ── /rate ─────────────────────────────────────────────────────────────────────
@@ -476,22 +555,6 @@ def do_redirect(url, nc):
     if not url.startswith('http'):
         url = 'https://' + url
 
-    import http.client
-
-    _PRIVATE_PREFIXES = ('127.', '10.', '0.', '169.254.', '192.168.',
-                         '172.16.', '172.17.', '172.18.', '172.19.',
-                         '172.20.', '172.21.', '172.22.', '172.23.',
-                         '172.24.', '172.25.', '172.26.', '172.27.',
-                         '172.28.', '172.29.', '172.30.', '172.31.',
-                         '::1', 'fc', 'fd')
-
-    def _is_private(host):
-        try:
-            ip = socket.gethostbyname(host)
-            return any(ip.startswith(p) for p in _PRIVATE_PREFIXES)
-        except Exception:
-            return False
-
     chain = []
     current = url
     max_hops = 15
@@ -500,14 +563,14 @@ def do_redirect(url, nc):
         chain.append(current)
         try:
             parsed_c = urlparse(current)
-            if _is_private(parsed_c.netloc.split(':')[0]):
-                chain.append('エラー: プライベートIPへのアクセスは禁止されています')
+            if parsed_c.scheme not in ('http', 'https') or not parsed_c.hostname:
+                chain.append('エラー: httpまたはhttpsのURLだけ確認できます')
                 break
             if parsed_c.scheme == 'https':
-                conn = http.client.HTTPSConnection(parsed_c.netloc, timeout=5,
+                conn = PublicHTTPSConnection(parsed_c.hostname, parsed_c.port, timeout=5,
                     context=ssl.create_default_context())
             else:
-                conn = http.client.HTTPConnection(parsed_c.netloc, timeout=5)
+                conn = PublicHTTPConnection(parsed_c.hostname, parsed_c.port, timeout=5)
             path = parsed_c.path or '/'
             if parsed_c.query: path += '?' + parsed_c.query
             conn.request('HEAD', path, headers={'User-Agent': 'clilap.org/1.0'})
@@ -558,7 +621,7 @@ def do_ssl(domain, nc):
 
     try:
         ctx = ssl.create_default_context()
-        with ctx.wrap_socket(socket.create_connection((domain, 443), timeout=8),
+        with ctx.wrap_socket(public_connect(domain, 443, timeout=8),
                              server_hostname=domain) as s:
             cert = s.getpeercert()
 
@@ -649,7 +712,7 @@ def do_sec(domain, nc):
     try:
         url = f'https://{domain}' if not domain.startswith('http') else domain
         req = Request(url, headers={'User-Agent': 'Mozilla/5.0 (compatible; clilap.org/1.0)'})
-        with urlopen(req, timeout=10) as r:
+        with public_urlopen(req, timeout=10) as r:
             headers = {k.lower(): v for k, v in r.headers.items()}
         status = r.status if hasattr(r, 'status') else 200
     except Exception as e:
@@ -824,23 +887,6 @@ def do_dnsmap(domain, nc):
     return '\n'.join(lines) + '\n'
 
 
-_PRIVATE_PREFIXES = [
-    '127.', '10.', '0.', '169.254.', '192.168.',
-    '172.16.', '172.17.', '172.18.', '172.19.', '172.20.', '172.21.',
-    '172.22.', '172.23.', '172.24.', '172.25.', '172.26.', '172.27.',
-    '172.28.', '172.29.', '172.30.', '172.31.',
-    '::1', 'fc', 'fd',
-]
-
-def is_private_host(host):
-    """SSRF guard: resolve host and check against private/loopback ranges."""
-    try:
-        resolved_ip = socket.gethostbyname(host)
-    except Exception:
-        return False
-    return any(resolved_ip.startswith(p) for p in _PRIVATE_PREFIXES)
-
-
 # ── /portcheck ────────────────────────────────────────────────────────────────
 
 _COMMON_PORTS = {
@@ -870,16 +916,15 @@ def do_portcheck(host, port_str, nc):
 
     service = _COMMON_PORTS.get(port, '不明')
 
-    if is_private_host(host):
-        lines = [sep(nc), cc(BR, '  プライベートIPへのアクセスは禁止されています', nc), sep(nc)]
-        return '\n'.join(lines) + '\n'
-
     start = time.time()
     try:
-        with socket.create_connection((host, port), timeout=2):
+        with public_connect(host, port, timeout=2):
             elapsed = (time.time() - start) * 1000
             status_str = cc(BG, '開放', nc)
             latency = cc(D, f'{elapsed:.1f}ms', nc)
+    except BlockedHost:
+        lines = [sep(nc), cc(BR, f'  {BLOCKED_MESSAGE}', nc), sep(nc)]
+        return '\n'.join(lines) + '\n'
     except (socket.timeout, ConnectionRefusedError, OSError):
         elapsed = (time.time() - start) * 1000
         status_str = cc(BR, '閉鎖', nc)
@@ -900,6 +945,10 @@ def do_portcheck(host, port_str, nc):
 
 def do_dns_all(domain, nc):
     import subprocess
+
+    # dig のオプションや、問い合わせ先の指定(@…)として読まれる文字を断る
+    if not re.fullmatch(r'\w[\w.-]*', domain):
+        return '\n'.join([sep(nc), cc(BR, '  無効なドメイン形式です', nc), sep(nc)]) + '\n'
 
     QTYPES = ['A', 'AAAA', 'MX', 'NS', 'TXT', 'CNAME', 'SOA', 'CAA', 'SRV']
 
@@ -1006,7 +1055,7 @@ def do_asn(query, nc):
             lines = [sep(nc), cc(BR, f'  名前解決に失敗: {query}', nc), sep(nc)]
             return '\n'.join(lines) + '\n'
 
-    if is_private_host(query):
+    if not is_public_ip(query):
         lines = [sep(nc), cc(BR, '  プライベートIPはASN情報を持ちません', nc), sep(nc)]
         return '\n'.join(lines) + '\n'
 
@@ -1055,16 +1104,12 @@ def do_robots(domain, nc):
                  sep(nc)]
         return '\n'.join(lines) + '\n'
 
-    if is_private_host(domain):
-        lines = [sep(nc), cc(BR, '  プライベートホストへのアクセスは禁止されています', nc), sep(nc)]
-        return '\n'.join(lines) + '\n'
-
     url = f'https://{domain}/robots.txt'
     try:
         req = Request(url, headers={'User-Agent': 'clilap.org/1.0'})
-        with urlopen(req, timeout=8) as r:
+        with public_urlopen(req, timeout=8) as r:
             body = r.read().decode('utf-8', errors='replace')
-    except URLError as e:
+    except (URLError, BlockedHost, http.client.HTTPException, ValueError) as e:
         lines = [sep(nc), cc(BR, f'  取得失敗: {e}', nc), sep(nc)]
         return '\n'.join(lines) + '\n'
 
